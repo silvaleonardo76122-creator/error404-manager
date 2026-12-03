@@ -1,7 +1,9 @@
 
 import os
+import asyncio
 import discord
 from discord.ext import commands
+from aiohttp import web
 
 intents = discord.Intents.default()
 
@@ -13,7 +15,6 @@ bot = commands.Bot(
 @bot.event
 async def on_ready():
     print(f"ERROR 404 Manager online: {bot.user}")
-    await bot.tree.sync()
 
 @bot.tree.command(
     name="status",
@@ -25,9 +26,37 @@ async def status(interaction: discord.Interaction):
         ephemeral=True
     )
 
-token = os.environ.get("DISCORD_TOKEN")
+async def health(request):
+    return web.Response(text="ERROR 404 Manager iniciado")
 
-if not token:
-    raise RuntimeError("Configure DISCORD_TOKEN na hospedagem.")
+async def main():
+    token = os.environ.get("DISCORD_TOKEN")
 
-bot.run(token)
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN não configurado")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.environ.get("PORT", "10000"))
+
+    site = web.TCPSite(
+        runner,
+        host="0.0.0.0",
+        port=port
+    )
+
+    await site.start()
+
+    try:
+        async with bot:
+            await bot.login(token)
+            await bot.tree.sync()
+            await bot.connect()
+    finally:
+        await runner.cleanup()
+
+asyncio.run(main())
