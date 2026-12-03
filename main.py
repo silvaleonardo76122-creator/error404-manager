@@ -3,6 +3,8 @@ import json
 import asyncio
 import logging
 import sqlite3
+import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -94,12 +96,21 @@ def vencedor(guild_id, semana):
         return con.execute('SELECT usuario, motivo, escolhido_por, escolhido_em FROM vencedores WHERE guild=? AND semana=?', (guild_id, semana)).fetchone()
 
 
+def normalizar_cargo(nome):
+    # Aceita emojis, acentos, hifens e espacos decorativos no nome do cargo.
+    texto = unicodedata.normalize('NFKD', nome.casefold())
+    texto = ''.join(letra for letra in texto if not unicodedata.combining(letra))
+    texto = re.sub(r'[^a-z0-9]+', ' ', texto).strip()
+    return texto
+
+
 def pode_escolher(interaction):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
     if interaction.user.id == interaction.guild.owner_id:
         return True
-    return any(cargo.name.casefold() in ('líder', 'lider', 'vice-líder', 'vice-lider') for cargo in interaction.user.roles)
+    return any(normalizar_cargo(cargo.name) in ('lider', 'vice lider')
+               for cargo in interaction.user.roles)
 
 
 @bot.event
