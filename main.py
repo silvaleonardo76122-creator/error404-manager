@@ -3,7 +3,6 @@ import json
 import asyncio
 import logging
 import sqlite3
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,8 +15,6 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('error404')
 intents = discord.Intents.default()
 intents.members = True
-intents.message_content = False  # Contamos mensagens, sem ler o conteúdo.
-intents.voice_states = True
 bot = commands.Bot(command_prefix='!', intents=intents)
 CONFIG_FILE = Path('boas_vindas_config.json')
 DB_FILE = Path('destaques404.sqlite3')
@@ -76,7 +73,6 @@ def formatar_mensagem(modelo, membro, mencionar=False):
 def banco():
     con = sqlite3.connect(DB_FILE, timeout=15)
     con.execute('PRAGMA busy_timeout=15000')
-    con.execute('CREATE TABLE IF NOT EXISTS atividade (guild INTEGER, usuario INTEGER, semana TEXT, mensagens INTEGER DEFAULT 0, voz_segundos INTEGER DEFAULT 0, PRIMARY KEY (guild, usuario, semana))')
     con.execute('CREATE TABLE IF NOT EXISTS vencedores (guild INTEGER, semana TEXT, usuario INTEGER, motivo TEXT, escolhido_por INTEGER, escolhido_em TEXT, PRIMARY KEY (guild, semana))')
     con.commit()
     return con
@@ -93,16 +89,6 @@ def intervalo_semana(chave):
     return f'{inicio:%d/%m/%Y} a {(inicio + timedelta(days=6)):%d/%m/%Y}'
 
 
-def registrar_atividade(guild_id, usuario_id, semana, mensagens=0, voz_segundos=0):
-    with banco() as con:
-        con.execute('INSERT INTO atividade (guild, usuario, semana, mensagens, voz_segundos) VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild, usuario, semana) DO UPDATE SET mensagens=mensagens+excluded.mensagens, voz_segundos=voz_segundos+excluded.voz_segundos', (guild_id, usuario_id, semana, mensagens, voz_segundos))
-
-
-def ranking(guild_id, semana):
-    with banco() as con:
-        return con.execute('SELECT usuario, mensagens, voz_segundos FROM atividade WHERE guild=? AND semana=? ORDER BY (mensagens + voz_segundos/300.0) DESC LIMIT 30', (guild_id, semana)).fetchall()
-
-
 def vencedor(guild_id, semana):
     with banco() as con:
         return con.execute('SELECT usuario, motivo, escolhido_por, escolhido_em FROM vencedores WHERE guild=? AND semana=?', (guild_id, semana)).fetchone()
@@ -111,58 +97,14 @@ def vencedor(guild_id, semana):
 def pode_escolher(interaction):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
-    if interaction.user.id == interaction.guild.owner_id or interaction.user.guild_permissions.administrator:
+    if interaction.user.id == interaction.guild.owner_id:
         return True
     return any(cargo.name.casefold() in ('líder', 'lider', 'vice-líder', 'vice-lider') for cargo in interaction.user.roles)
-
-
-ultima_mensagem = {}  # Uma mensagem pontuada por usuário a cada 60 segundos.
-entrada_voz = {}
 
 
 @bot.event
 async def on_ready():
     logger.info('ERROR 404 Manager online: %s', bot.user)
-    # Recomeça a contagem de voz para quem já estiver conectado após reinício.
-    agora = time.monotonic()
-    for guild in bot.guilds:
-        for canal in guild.voice_channels:
-            for membro in canal.members:
-                if not membro.bot:
-                    entrada_voz[(guild.id, membro.id)] = (agora, semana_atual())
-
-
-@bot.event
-async def on_message(message: discord.Message):
-    if message.guild and not message.author.bot and isinstance(message.channel, discord.TextChannel):
-        chave = (message.guild.id, message.author.id)
-        agora = time.monotonic()
-        if agora - ultima_mensagem.get(chave, -100000) >= 60:
-            ultima_mensagem[chave] = agora
-            try:
-                registrar_atividade(message.guild.id, message.author.id, semana_atual(), mensagens=1)
-            except sqlite3.Error:
-                logger.exception('Falha ao registrar mensagem')
-    await bot.process_commands(message)
-
-
-@bot.event
-async def on_voice_state_update(member, before, after):
-    if member.bot or before.channel == after.channel:
-        return
-    chave = (member.guild.id, member.id)
-    agora = time.monotonic()
-    anterior = entrada_voz.pop(chave, None)
-    if anterior:
-        inicio, semana = anterior
-        segundos = max(0, int(agora - inicio))
-        if segundos:
-            try:
-                registrar_atividade(member.guild.id, member.id, semana, voz_segundos=segundos)
-            except sqlite3.Error:
-                logger.exception('Falha ao registrar voz')
-    if after.channel is not None:
-        entrada_voz[chave] = (agora, semana_atual())
 
 
 @bot.event
@@ -481,11 +423,11 @@ async def parar_limpeza(interaction: discord.Interaction):
     await interaction.response.send_message('🛑 Interrupção solicitada.\nO bot vai parar assim que possível.\nAs mensagens já apagadas não podem ser recuperadas.', ephemeral=True)
 
 
-# DESTAQUE SEMANAL MISTO
+# DESTAQUE SEMANAL - ESCOLHA MANUAL DA LIDERANCA
 
 def embed_destaque(guild, semana, registro):
     embed = discord.Embed(title='🏆 ERROR 404 • DESTAQUE SEMANAL', color=discord.Color.gold())
-    embed.description = '⚔️ **RESPEITO • UNIÃO • LEALDADE**'
+    embed.description = '⛏️ Reconhecimento por contribuições no Minecraft e no Discord.\n👑 Escolha exclusiva da liderança.'
     embed.add_field(name='📅 Semana', value=intervalo_semana(semana), inline=False)
     if registro:
         usuario, motivo, escolhido_por, escolhido_em = registro
@@ -546,41 +488,6 @@ async def configurar_destaque(interaction: discord.Interaction, canal: discord.T
         await interaction.followup.send(f'⚠️ Não foi possível publicar o painel: {erro}', ephemeral=True)
         return
     await interaction.followup.send(f'✅ Painel criado em {canal.mention}.', ephemeral=True)
-
-
-@bot.tree.command(name='sugestoes_destaque', description='Mostra os cinco candidatos mais ativos nesta semana')
-@app_commands.guild_only()
-async def sugestoes_destaque(interaction: discord.Interaction):
-    if not pode_escolher(interaction):
-        await interaction.response.send_message('❌ Apenas Líder e Vice-Líder podem consultar estas sugestões.', ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True)
-    semana = semana_atual()
-    linhas = []
-    for usuario, mensagens, voz in ranking(interaction.guild.id, semana):
-        membro = interaction.guild.get_member(usuario)
-        if not membro or membro.bot:
-            continue
-        # Os dados são sugestões, não um julgamento de qualidade.
-        linhas.append(f'**{len(linhas)+1}. {discord.utils.escape_markdown(membro.display_name)}** — {mensagens} mensagens válidas · {voz // 60} min de voz · {mensagens + voz // 300} pontos')
-        if len(linhas) == 5:
-            break
-    texto = '\n'.join(linhas) if linhas else 'Ainda não há atividade registrada nesta semana.'
-    await interaction.followup.send(f'🏆 **SUGESTÕES • {intervalo_semana(semana)}**\n\n{texto}\n\n📌 A liderança decide o vencedor; pontuação não concede prêmio automaticamente.', ephemeral=True)
-
-
-@bot.tree.command(name='ranking_semanal', description='Consulta o ranking de participação desta semana')
-@app_commands.guild_only()
-async def ranking_semanal(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    linhas = []
-    for usuario, mensagens, voz in ranking(interaction.guild.id, semana_atual()):
-        membro = interaction.guild.get_member(usuario)
-        if membro and not membro.bot:
-            linhas.append(f'{len(linhas)+1}. {discord.utils.escape_markdown(membro.display_name)} — {mensagens + voz // 300} pontos')
-        if len(linhas) >= 10:
-            break
-    await interaction.followup.send('📊 **RANKING SEMANAL**\n' + ('\n'.join(linhas) if linhas else 'Sem registros nesta semana.'), ephemeral=True)
 
 
 @bot.tree.command(name='escolher_destaque', description='Liderança escolhe o destaque da semana')
