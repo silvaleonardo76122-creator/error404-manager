@@ -17,6 +17,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger('error404')
 intents = discord.Intents.default()
 intents.members = True
+intents.voice_states = True
 bot = commands.Bot(command_prefix='!', intents=intents)
 CONFIG_FILE = Path('boas_vindas_config.json')
 DB_FILE = Path('destaques404.sqlite3')
@@ -53,6 +54,7 @@ def config_servidor(guild_id):
         'despedidas_texto': '**{nome}** saiu do **ERROR 404**. 🛡️\nAgora somos **{total}** integrantes.',
         'destaque_canal': None,
         'destaque_mensagem': None,
+        'cargos_relatorios': [],
     }
     for chave, valor in padroes.items():
         dados.setdefault(chave, valor)
@@ -76,6 +78,8 @@ def banco():
     con = sqlite3.connect(DB_FILE, timeout=15)
     con.execute('PRAGMA busy_timeout=15000')
     con.execute('CREATE TABLE IF NOT EXISTS vencedores (guild INTEGER, semana TEXT, usuario INTEGER, motivo TEXT, escolhido_por INTEGER, escolhido_em TEXT, PRIMARY KEY (guild, semana))')
+    con.execute('CREATE TABLE IF NOT EXISTS atividade (guild INTEGER, usuario INTEGER, dia TEXT, mensagens INTEGER DEFAULT 0, voz_segundos INTEGER DEFAULT 0, PRIMARY KEY(guild, usuario, dia))')
+    con.execute('CREATE TABLE IF NOT EXISTS ultima_atividade (guild INTEGER, usuario INTEGER, instante TEXT, tipo TEXT, PRIMARY KEY(guild, usuario))')
     con.commit()
     return con
 
@@ -116,6 +120,7 @@ def pode_escolher(interaction):
 @bot.event
 async def on_ready():
     logger.info('ERROR 404 Manager online: %s', bot.user)
+    inicializar_voz()
 
 
 @bot.event
@@ -265,175 +270,6 @@ async def desativar_avisos(interaction: discord.Interaction, tipo: app_commands.
     await interaction.response.send_message('✅ Avisos desativados conforme solicitado.', ephemeral=True)
 
 
-# LIMPEZA - MANTIDA
-limpeza = {'ativa': False, 'parar': False, 'apagadas': 0, 'canal': 'Nenhum', 'resultado': 'Nenhuma limpeza iniciada.', 'usuario_id': None, 'tarefa': None}
-
-
-def usuario_autorizado(interaction):
-    return bool(interaction.guild and interaction.user.guild_permissions.manage_messages)
-
-
-def verificar_canais(guild, canais_ids):
-    membro_bot = guild.me
-    if membro_bot is None:
-        raise ValueError('Não foi possível identificar o bot no servidor.')
-    canais = []
-    for canal_id in canais_ids:
-        canal = guild.get_channel(canal_id)
-        if not isinstance(canal, discord.TextChannel):
-            raise ValueError('Um dos canais não existe ou não é de texto.')
-        permissoes = canal.permissions_for(membro_bot)
-        if not (permissoes.view_channel and permissoes.read_message_history and permissoes.manage_messages):
-            raise ValueError(f'Faltam permissões em #{canal.name}.')
-        canais.append(canal)
-    return canais
-
-
-async def executar_limpeza(canais):
-    try:
-        for canal in canais:
-            if limpeza['parar']:
-                break
-            limpeza['canal'] = canal.name
-            logger.info('Iniciando limpeza: %s', canal.name)
-            async for mensagem in canal.history(limit=None, oldest_first=False):
-                if limpeza['parar']:
-                    break
-                try:
-                    await mensagem.delete()
-                    limpeza['apagadas'] += 1
-                    if limpeza['apagadas'] % 50 == 0:
-                        logger.info('Mensagens apagadas: %s', limpeza['apagadas'])
-                except discord.NotFound:
-                    continue
-                except discord.Forbidden:
-                    limpeza['resultado'] = f'Sem permissão para apagar mensagens em #{canal.name}.'
-                    return
-                except discord.HTTPException as erro:
-                    limpeza['resultado'] = f'Erro em #{canal.name}: {erro}'
-                    logger.exception('Erro HTTP durante a limpeza')
-                    return
-        if limpeza['parar']:
-            limpeza['resultado'] = f"Limpeza interrompida. {limpeza['apagadas']} mensagens já foram apagadas."
-        else:
-            limpeza['resultado'] = f"Limpeza concluída! {limpeza['apagadas']} mensagens apagadas."
-    except asyncio.CancelledError:
-        limpeza['resultado'] = f"Limpeza interrompida pelo sistema. {limpeza['apagadas']} mensagens apagadas."
-        raise
-    except Exception:
-        logger.exception('Erro inesperado durante a limpeza')
-        limpeza['resultado'] = 'Ocorreu um erro inesperado. Consulte os Logs do Render.'
-    finally:
-        limpeza['ativa'] = False
-        limpeza['canal'] = 'Nenhum'
-        limpeza['tarefa'] = None
-        logger.info(limpeza['resultado'])
-
-
-class ConfirmarLimpeza(discord.ui.View):
-    def __init__(self, usuario_id, guild_id, canais_ids):
-        super().__init__(timeout=180)
-        self.usuario_id = usuario_id
-        self.guild_id = guild_id
-        self.canais_ids = canais_ids
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.usuario_id:
-            await interaction.response.send_message('❌ Este painel pertence a outro usuário.', ephemeral=True)
-            return False
-        return True
-
-    @discord.ui.button(label='CONFIRMAR EXCLUSÃO', style=discord.ButtonStyle.danger, emoji='🗑️')
-    async def confirmar(self, interaction, button):
-        await interaction.response.defer(ephemeral=True)
-        if not usuario_autorizado(interaction):
-            await interaction.edit_original_response(content='❌ Você não tem permissão.', view=None)
-            return
-        if not interaction.guild or interaction.guild.id != self.guild_id:
-            await interaction.edit_original_response(content='❌ Servidor inválido.', view=None)
-            return
-        if limpeza['ativa']:
-            await interaction.edit_original_response(content='⚠️ Já existe uma limpeza em andamento.', view=None)
-            return
-        try:
-            canais = verificar_canais(interaction.guild, self.canais_ids)
-        except ValueError as erro:
-            await interaction.edit_original_response(content=f'❌ {erro}', view=None)
-            return
-        limpeza.update(ativa=True, parar=False, apagadas=0, canal='Preparando...', resultado='Limpeza iniciada.', usuario_id=interaction.user.id)
-        self.clear_items()
-        try:
-            await interaction.edit_original_response(content='🧹 **LIMPEZA INICIADA!**\n\nO bot está apagando as mensagens.\nIsso inclui mensagens antigas.\n\nUse `/limpeza_status` para acompanhar.\nUse `/parar_limpeza` para interromper.', view=self)
-        except Exception:
-            limpeza['ativa'] = False
-            limpeza['resultado'] = 'Não foi possível iniciar a limpeza.'
-            logger.exception('Falha ao atualizar painel de confirmação')
-            return
-        limpeza['tarefa'] = asyncio.create_task(executar_limpeza(canais))
-
-    @discord.ui.button(label='CANCELAR', style=discord.ButtonStyle.secondary, emoji='❌')
-    async def cancelar(self, interaction, button):
-        self.clear_items()
-        await interaction.response.edit_message(content='✅ Operação cancelada. Nenhuma limpeza foi iniciada por este painel.', view=self)
-
-
-class SelecionarCanais(discord.ui.ChannelSelect):
-    def __init__(self, usuario_id, guild_id):
-        super().__init__(placeholder='Selecione os canais para limpar', channel_types=[discord.ChannelType.text], min_values=1, max_values=10)
-        self.usuario_id = usuario_id
-        self.guild_id = guild_id
-
-    async def callback(self, interaction):
-        await interaction.response.defer(ephemeral=True)
-        if interaction.user.id != self.usuario_id:
-            await interaction.followup.send('❌ Este painel não pertence a você.', ephemeral=True)
-            return
-        if not usuario_autorizado(interaction):
-            await interaction.followup.send('❌ Você não tem permissão.', ephemeral=True)
-            return
-        canais_ids = [canal.id for canal in self.values]
-        nomes = '\n'.join(f'• <#{canal_id}>' for canal_id in canais_ids)
-        await interaction.followup.send('⚠️ **CONFIRMAÇÃO DE LIMPEZA**\n\n' f'**Canais selecionados:**\n{nomes}\n\n' '🗑️ Todas as mensagens acessíveis serão apagadas, inclusive as de mais de um ano.\n\n' '📌 Mensagens fixadas também serão apagadas.\n\n' '🚨 **ESSA AÇÃO É IRREVERSÍVEL!**\n\nDeseja realmente continuar?', view=ConfirmarLimpeza(self.usuario_id, self.guild_id, canais_ids), ephemeral=True)
-
-
-class PainelLimpeza(discord.ui.View):
-    def __init__(self, usuario_id, guild_id):
-        super().__init__(timeout=180)
-        self.add_item(SelecionarCanais(usuario_id, guild_id))
-
-
-@bot.tree.command(name='limpar', description='Abre o painel de limpeza de mensagens')
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.checks.has_permissions(manage_messages=True)
-async def limpar(interaction: discord.Interaction):
-    if limpeza['ativa']:
-        await interaction.response.send_message('⚠️ Já existe uma limpeza em andamento.', ephemeral=True)
-        return
-    await interaction.response.send_message('🧹 **ERROR 404 — PAINEL DE LIMPEZA**\n\nSelecione de 1 a 10 canais.\n\nO bot poderá apagar mensagens recentes e antigas.\n\n⚠️ Nenhuma mensagem será apagada antes da confirmação.', view=PainelLimpeza(interaction.user.id, interaction.guild.id), ephemeral=True)
-
-
-@bot.tree.command(name='limpeza_status', description='Mostra o progresso da limpeza')
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.checks.has_permissions(manage_messages=True)
-async def limpeza_status(interaction: discord.Interaction):
-    situacao = '🟢 Em andamento' if limpeza['ativa'] else '⚪ Parada'
-    await interaction.response.send_message('🧹 **STATUS DA LIMPEZA**\n\n' f"**Situação:** {situacao}\n**Canal:** {limpeza['canal']}\n" f"**Mensagens apagadas:** {limpeza['apagadas']}\n\n**Resultado:** {limpeza['resultado']}", ephemeral=True)
-
-
-@bot.tree.command(name='parar_limpeza', description='Solicita a interrupção da limpeza')
-@app_commands.guild_only()
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.checks.has_permissions(manage_messages=True)
-async def parar_limpeza(interaction: discord.Interaction):
-    if not limpeza['ativa']:
-        await interaction.response.send_message('Não existe limpeza em andamento.', ephemeral=True)
-        return
-    limpeza['parar'] = True
-    await interaction.response.send_message('🛑 Interrupção solicitada.\nO bot vai parar assim que possível.\nAs mensagens já apagadas não podem ser recuperadas.', ephemeral=True)
-
-
 # DESTAQUE SEMANAL - ESCOLHA MANUAL DA LIDERANCA
 
 def embed_destaque(guild, semana, registro):
@@ -460,20 +296,33 @@ async def publicar_painel(guild):
     dados = config_servidor(guild.id)
     canal = guild.get_channel(dados.get('destaque_canal') or 0)
     if not isinstance(canal, discord.TextChannel):
-        raise ValueError('Configure o canal com /configurar_destaque.')
-    semana = semana_atual()
-    embed = embed_destaque(guild, semana, vencedor(guild.id, semana))
-    mensagem_id = dados.get('destaque_mensagem')
-    if mensagem_id:
+        raise ValueError('Canal do destaque não configurado. Use /configurar_destaque.')
+    perms = canal.permissions_for(guild.me)
+    if not (perms.view_channel and perms.read_message_history and perms.send_messages and perms.embed_links):
+        raise ValueError('Faltam permissões para o bot no canal de destaque.')
+    embed = embed_destaque(guild, semana_atual(), vencedor(guild.id, semana_atual()))
+    mensagem = None
+    mid = dados.get('destaque_mensagem')
+    if mid:
         try:
-            mensagem = await canal.fetch_message(mensagem_id)
-            await mensagem.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-            return mensagem
+            mensagem = await canal.fetch_message(int(mid))
         except discord.NotFound:
-            pass
-    mensagem = await canal.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-    dados['destaque_mensagem'] = mensagem.id
-    salvar_config()
+            logger.warning('Painel salvo %s não encontrado; buscando painel existente', mid)
+    if mensagem is None:
+        async for item in canal.history(limit=200):
+            if item.author.id == bot.user.id and item.embeds and item.embeds[0].title == '🏆 ERROR 404 • DESTAQUE SEMANAL':
+                mensagem = item
+                break
+    if mensagem:
+        await mensagem.edit(embed=embed)
+    else:
+        mensagem = await canal.send(embed=embed)
+    if dados.get('destaque_mensagem') != mensagem.id:
+        dados['destaque_mensagem'] = mensagem.id
+        try:
+            salvar_config()
+        except OSError:
+            logger.exception('Painel publicado, mas ID não pôde ser salvo')
     return mensagem
 
 
@@ -489,8 +338,9 @@ async def configurar_destaque(interaction: discord.Interaction, canal: discord.T
         await interaction.followup.send('❌ O bot precisa ver, enviar mensagens, incorporar links e ler histórico nesse canal.', ephemeral=True)
         return
     dados = config_servidor(interaction.guild.id)
+    if dados.get('destaque_canal') != canal.id:
+        dados['destaque_mensagem'] = None
     dados['destaque_canal'] = canal.id
-    dados['destaque_mensagem'] = None
     try:
         salvar_config()
         await publicar_painel(interaction.guild)
@@ -520,9 +370,9 @@ async def escolher_destaque(interaction: discord.Interaction, membro: discord.Me
         with banco() as con:
             con.execute('INSERT INTO vencedores (guild, semana, usuario, motivo, escolhido_por, escolhido_em) VALUES (?, ?, ?, ?, ?, ?)', (interaction.guild.id, semana, membro.id, motivo, interaction.user.id, datetime.now(timezone.utc).isoformat()))
         await publicar_painel(interaction.guild)
-    except (sqlite3.Error, OSError, discord.HTTPException, ValueError):
+    except (sqlite3.Error, OSError, discord.HTTPException, ValueError) as erro:
         logger.exception('Falha ao escolher destaque')
-        await interaction.followup.send('⚠️ Não foi possível concluir a publicação. Confira o canal e tente novamente.', ephemeral=True)
+        await interaction.followup.send(f'⚠️ Vencedor pode ter sido salvo, mas o painel falhou: {str(erro)[:250]}', ephemeral=True)
         return
     await interaction.followup.send(f'🏆 {membro.mention} foi escolhido(a) como destaque da semana!', ephemeral=True)
 
@@ -543,9 +393,9 @@ async def atualizar_destaque(interaction: discord.Interaction, membro: discord.M
         with banco() as con:
             con.execute('INSERT INTO vencedores (guild, semana, usuario, motivo, escolhido_por, escolhido_em) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(guild, semana) DO UPDATE SET usuario=excluded.usuario, motivo=excluded.motivo, escolhido_por=excluded.escolhido_por, escolhido_em=excluded.escolhido_em', (interaction.guild.id, semana, membro.id, motivo, interaction.user.id, datetime.now(timezone.utc).isoformat()))
         await publicar_painel(interaction.guild)
-    except (sqlite3.Error, OSError, discord.HTTPException, ValueError):
+    except (sqlite3.Error, OSError, discord.HTTPException, ValueError) as erro:
         logger.exception('Falha ao atualizar destaque')
-        await interaction.followup.send('⚠️ Não foi possível concluir a atualização. Confira o canal e tente novamente.', ephemeral=True)
+        await interaction.followup.send(f'⚠️ Registro pode ter sido salvo, mas o painel falhou: {str(erro)[:250]}', ephemeral=True)
         return
     await interaction.followup.send(f'✅ Destaque atualizado para {membro.mention}.', ephemeral=True)
 
@@ -571,6 +421,215 @@ async def historico_destaques(interaction: discord.Interaction):
         nome = discord.utils.escape_markdown(membro.display_name) if membro else f'ID {usuario}'
         linhas.append(f'🏆 **{intervalo_semana(semana)}** — {nome}\n{discord.utils.escape_mentions(motivo[:140])}')
     await interaction.response.send_message('📜 **HISTÓRICO DE DESTAQUES**\n\n' + '\n\n'.join(linhas), ephemeral=True)
+
+
+# MONITORAMENTO DE ATIVIDADE - sem leitura do conteúdo das mensagens
+# Dados começam a ser coletados após a instalação. Render gratuito não possui disco persistente.
+voz_ativa = {}  # (guild_id, user_id) -> (datetime UTC, canal_id)
+
+
+def pode_relatorios(interaction):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return False
+    if interaction.user.id == interaction.guild.owner_id:
+        return True
+    dados = config_servidor(interaction.guild.id)
+    ids = dados.get('cargos_relatorios') or []
+    if ids:
+        return any(cargo.id in ids for cargo in interaction.user.roles)
+    return any(normalizar_cargo(cargo.name) in ('lider', 'vice lider', 'braco direito') for cargo in interaction.user.roles)
+
+
+async def validar_relatorio(interaction):
+    if pode_relatorios(interaction):
+        return True
+    await interaction.response.send_message('🔒 Relatórios exclusivos de Líder, Vice Líder e Braço Direito.', ephemeral=True)
+    return False
+
+
+def registrar_atividade(gid, uid, tipo, instante=None, segundos=0):
+    instante = instante or datetime.now(timezone.utc)
+    dia = instante.astimezone(TZ_BR).date().isoformat()
+    with banco() as con:
+        if tipo == 'mensagem':
+            con.execute('INSERT INTO atividade(guild,usuario,dia,mensagens) VALUES (?,?,?,1) ON CONFLICT(guild,usuario,dia) DO UPDATE SET mensagens=mensagens+1', (gid, uid, dia))
+        if segundos > 0:
+            con.execute('INSERT INTO atividade(guild,usuario,dia,voz_segundos) VALUES (?,?,?,?) ON CONFLICT(guild,usuario,dia) DO UPDATE SET voz_segundos=voz_segundos+excluded.voz_segundos', (gid, uid, dia, segundos))
+        con.execute('INSERT INTO ultima_atividade(guild,usuario,instante,tipo) VALUES (?,?,?,?) ON CONFLICT(guild,usuario) DO UPDATE SET instante=excluded.instante,tipo=excluded.tipo', (gid, uid, instante.isoformat(), tipo))
+
+
+def finalizar_voz(gid, uid):
+    inicio = voz_ativa.pop((gid, uid), None)
+    if inicio is None:
+        return
+    agora = datetime.now(timezone.utc)
+    inicio_dt = inicio
+    # Divide o tempo entre os dias no fuso de Brasília, para relatórios corretos.
+    with banco() as con:
+        while inicio_dt < agora:
+            dia_local = inicio_dt.astimezone(TZ_BR).date()
+            proxima_meia_noite = datetime.combine(dia_local + timedelta(days=1), datetime.min.time(), TZ_BR).astimezone(timezone.utc)
+            fim = min(agora, proxima_meia_noite)
+            segundos = max(0, int((fim - inicio_dt).total_seconds()))
+            if segundos:
+                con.execute('INSERT INTO atividade(guild,usuario,dia,voz_segundos) VALUES (?,?,?,?) ON CONFLICT(guild,usuario,dia) DO UPDATE SET voz_segundos=voz_segundos+excluded.voz_segundos', (gid, uid, dia_local.isoformat(), segundos))
+            inicio_dt = fim
+        con.execute('INSERT INTO ultima_atividade(guild,usuario,instante,tipo) VALUES (?,?,?,?) ON CONFLICT(guild,usuario) DO UPDATE SET instante=excluded.instante,tipo=excluded.tipo', (gid, uid, agora.isoformat(), 'voz'))
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.guild and not message.author.bot:
+        try:
+            registrar_atividade(message.guild.id, message.author.id, 'mensagem')
+        except sqlite3.Error:
+            logger.exception('Falha ao registrar mensagem')
+    await bot.process_commands(message)
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.bot:
+        return
+    chave = (member.guild.id, member.id)
+    try:
+        if before.channel is not None and (after.channel is None or after.channel.id != before.channel.id):
+            finalizar_voz(*chave)
+        if after.channel is not None and chave not in voz_ativa:
+            voz_ativa[chave] = datetime.now(timezone.utc)
+            registrar_atividade(member.guild.id, member.id, 'voz')
+    except sqlite3.Error:
+        logger.exception('Falha ao registrar voz')
+
+
+def inicializar_voz():
+    agora = datetime.now(timezone.utc)
+    for guild in bot.guilds:
+        for canal in guild.voice_channels:
+            for member in canal.members:
+                if not member.bot:
+                    voz_ativa.setdefault((guild.id, member.id), agora)
+        for canal in guild.stage_channels:
+            for member in canal.members:
+                if not member.bot:
+                    voz_ativa.setdefault((guild.id, member.id), agora)
+
+
+def tempo_legivel(segundos):
+    minutos = max(0, int(segundos)) // 60
+    return f'{minutos // 60}h {minutos % 60:02d}min'
+
+
+def atividade_periodo(gid, uid, dias):
+    inicio = (datetime.now(TZ_BR).date() - timedelta(days=dias-1)).isoformat()
+    with banco() as con:
+        mensagens, segundos = con.execute('SELECT COALESCE(SUM(mensagens),0), COALESCE(SUM(voz_segundos),0) FROM atividade WHERE guild=? AND usuario=? AND dia>=?', (gid, uid, inicio)).fetchone()
+        ultima = con.execute('SELECT instante,tipo FROM ultima_atividade WHERE guild=? AND usuario=?', (gid, uid)).fetchone()
+    agora = datetime.now(timezone.utc)
+    if (gid, uid) in voz_ativa:
+        segundos += max(0, int((agora - max(voz_ativa[(gid, uid)], datetime.combine(datetime.fromisoformat(inicio).date(), datetime.min.time(), TZ_BR).astimezone(timezone.utc))).total_seconds()))
+    return mensagens, segundos, ultima
+
+
+def formatar_ultima(ultima):
+    if not ultima:
+        return 'Nenhuma atividade registrada'
+    instante = datetime.fromisoformat(ultima[0])
+    return f'<t:{int(instante.timestamp())}:R> ({"mensagem" if ultima[1] == "mensagem" else "voz"})'
+
+
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+@bot.tree.command(name='configurar_relatorios', description='Define os três cargos autorizados aos relatórios')
+async def configurar_relatorios(interaction: discord.Interaction, lider: discord.Role, vice_lider: discord.Role, braco_direito: discord.Role):
+    config_servidor(interaction.guild.id)['cargos_relatorios'] = [lider.id, vice_lider.id, braco_direito.id]
+    try:
+        salvar_config()
+    except OSError:
+        logger.exception('Não foi possível salvar cargos de relatórios')
+        await interaction.response.send_message('⚠️ Não foi possível salvar os cargos.', ephemeral=True)
+        return
+    await interaction.response.send_message('✅ Acesso configurado para os três cargos selecionados.', ephemeral=True)
+
+
+@bot.tree.command(name='atividade', description='Consulta a atividade de um integrante')
+@app_commands.guild_only()
+async def atividade(interaction: discord.Interaction, membro: discord.Member, dias: app_commands.Range[int, 1, 90] = 7):
+    if not await validar_relatorio(interaction):
+        return
+    msgs, seg, ultima = atividade_periodo(interaction.guild.id, membro.id, dias)
+    embed = discord.Embed(title='📊 ERROR 404 • Atividade individual', color=discord.Color.blurple())
+    embed.add_field(name='👤 Integrante', value=membro.mention, inline=False)
+    embed.add_field(name=f'💬 Mensagens ({dias} dias)', value=str(msgs))
+    embed.add_field(name='🎧 Tempo em call', value=tempo_legivel(seg))
+    embed.add_field(name='🕒 Última atividade', value=formatar_ultima(ultima), inline=False)
+    embed.add_field(name='📅 Entrada no servidor', value=f'<t:{int(membro.joined_at.timestamp())}:D>' if membro.joined_at else 'Não disponível', inline=False)
+    embed.set_footer(text='Dados coletados a partir da ativação do monitoramento.')
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name='ranking_atividade', description='Ranking de participação em mensagens e calls')
+@app_commands.guild_only()
+async def ranking_atividade(interaction: discord.Interaction, dias: app_commands.Range[int, 1, 90] = 7):
+    if not await validar_relatorio(interaction):
+        return
+    inicio = (datetime.now(TZ_BR).date() - timedelta(days=dias-1)).isoformat()
+    with banco() as con:
+        rows = con.execute('SELECT usuario,SUM(mensagens),SUM(voz_segundos) FROM atividade WHERE guild=? AND dia>=? GROUP BY usuario', (interaction.guild.id, inicio)).fetchall()
+    itens = []
+    for uid, msgs, seg in rows:
+        membro = interaction.guild.get_member(uid)
+        if membro and not membro.bot:
+            seg += max(0, int((datetime.now(timezone.utc)-voz_ativa[(interaction.guild.id, uid)]).total_seconds())) if (interaction.guild.id, uid) in voz_ativa else 0
+            itens.append((membro, msgs, seg))
+    itens.sort(key=lambda x: (x[1], x[2]), reverse=True)
+    linhas = [f'**{i}.** {discord.utils.escape_markdown(m.display_name)} — 💬 {msgs} | 🎧 {tempo_legivel(seg)}' for i,(m,msgs,seg) in enumerate(itens[:15], 1)]
+    await interaction.response.send_message(f'🏆 **ATIVIDADE — ÚLTIMOS {dias} DIAS**\n\n' + ('\n'.join(linhas) if linhas else 'Sem atividade registrada.'), ephemeral=True)
+
+
+@bot.tree.command(name='atividade_geral', description='Resumo de mensagens e chamadas do clã')
+@app_commands.guild_only()
+async def atividade_geral(interaction: discord.Interaction, dias: app_commands.Range[int, 1, 90] = 7):
+    if not await validar_relatorio(interaction):
+        return
+    inicio = (datetime.now(TZ_BR).date() - timedelta(days=dias-1)).isoformat()
+    with banco() as con:
+        msgs, seg, membros = con.execute('SELECT COALESCE(SUM(mensagens),0),COALESCE(SUM(voz_segundos),0),COUNT(DISTINCT usuario) FROM atividade WHERE guild=? AND dia>=?', (interaction.guild.id, inicio)).fetchone()
+    seg += sum(max(0, int((datetime.now(timezone.utc)-inicio_voz).total_seconds())) for (gid,uid),inicio_voz in voz_ativa.items() if gid == interaction.guild.id)
+    await interaction.response.send_message(f'📊 **ERROR 404 — ÚLTIMOS {dias} DIAS**\n💬 Mensagens: **{msgs}**\n🎧 Tempo total em calls: **{tempo_legivel(seg)}**\n👥 Integrantes com atividade registrada: **{membros}**', ephemeral=True)
+
+
+@bot.tree.command(name='relatorio_semanal', description='Resumo de atividade dos últimos sete dias')
+@app_commands.guild_only()
+async def relatorio_semanal(interaction: discord.Interaction):
+    await atividade_geral.callback(interaction, 7)
+
+
+@bot.tree.command(name='inativos', description='Lista membros sem atividade registrada nos últimos dias')
+@app_commands.guild_only()
+async def inativos(interaction: discord.Interaction, dias: app_commands.Range[int, 1, 90] = 7):
+    if not await validar_relatorio(interaction):
+        return
+    limite = datetime.now(timezone.utc) - timedelta(days=dias)
+    with banco() as con:
+        ultimas = dict(con.execute('SELECT usuario,instante FROM ultima_atividade WHERE guild=?', (interaction.guild.id,)).fetchall())
+    membros = []
+    for membro in interaction.guild.members:
+        if membro.bot:
+            continue
+        if (interaction.guild.id, membro.id) in voz_ativa:
+            continue
+        valor = ultimas.get(membro.id)
+        if valor is None:
+            membros.append(f'• {discord.utils.escape_markdown(membro.display_name)} — sem registro')
+        elif datetime.fromisoformat(valor) < limite:
+            membros.append(f'• {discord.utils.escape_markdown(membro.display_name)} — {formatar_ultima((valor,"atividade"))}')
+    cabecalho = f'💤 **SEM ATIVIDADE REGISTRADA HÁ {dias} DIAS**\n\n'
+    resposta = cabecalho + ('\n'.join(membros[:25]) if membros else 'Nenhum integrante identificado.')
+    if len(membros) > 25:
+        resposta += f'\n... e mais {len(membros)-25} integrantes.'
+    await interaction.response.send_message(resposta[:1950], ephemeral=True)
 
 
 # RENDER
